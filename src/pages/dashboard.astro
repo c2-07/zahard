@@ -228,6 +228,7 @@ if (user?.role === 'admin') {
               <li>Log in to your account: <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1.5 py-0.5 rounded ml-1 text-[var(--paper)]"><span class="font-bold">za</span> login</code></li>
               <li>Ask a question: <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1.5 py-0.5 rounded ml-1 text-[var(--paper)]"><span class="font-bold">za</span> <span class="opacity-80 underline underline-offset-4">"Hello world!"</span></code></li>
               <li>Use reasoning: <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1.5 py-0.5 rounded ml-1 text-[var(--paper)]"><span class="font-bold">za</span> <span class="opacity-60">-t</span> <span class="opacity-80 underline underline-offset-4">"Explain quantum physics"</span></code></li>
+              <li>Tag files for context: <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1.5 py-0.5 rounded ml-1 text-[var(--paper)]"><span class="font-bold">za</span> <span class="opacity-80">error.html ss.png</span> <span class="opacity-80 underline underline-offset-4">"analyze this"</span></code></li>
             </ol>
           </div>
         </div>
@@ -305,6 +306,67 @@ if (user?.role === 'admin') {
           </div>
         </div>
 
+        <!-- FILE TAGGING -->
+        <div class="card p-6 mb-8">
+          <div class="flex items-center gap-2 mb-2">
+            <span class="font-mono text-violet-400 text-lg font-bold">@</span>
+            <h2 class="text-xl font-bold uppercase tracking-wider">File Tagging</h2>
+          </div>
+          <p class="mb-6 text-sm opacity-80">
+            Pass any file path as an argument — <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1">za</code> automatically detects and attaches it as context. Mix files and your prompt in any order:
+          </p>
+
+          <div class="space-y-4">
+            <!-- Text / code files -->
+            <div class="border border-[var(--border)] bg-[#000000] p-4 rounded-sm">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs uppercase font-semibold tracking-wider text-[var(--paper)]">📄 Text &amp; Code Files</span>
+                <button type="button" class="btn-ghost !px-2.5 !py-1 !text-[10px] copy-btn" data-command='za main.rs Cargo.toml "explain this project structure"'>Copy</button>
+              </div>
+              <div class="font-mono text-xs text-[var(--paper)] opacity-90 overflow-x-auto whitespace-pre scrollbar-hide">
+                <code>za main.rs Cargo.toml "explain this project structure"</code>
+              </div>
+              <div class="text-[11px] opacity-50 mt-1">Content is read and inlined as context. Works with any text/code file extension.</div>
+            </div>
+
+            <!-- Images -->
+            <div class="border border-[var(--border)] bg-[#000000] p-4 rounded-sm">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs uppercase font-semibold tracking-wider text-[var(--paper)]">🖼 Image Files <span class="text-violet-400 ml-1">(Vision)</span></span>
+                <button type="button" class="btn-ghost !px-2.5 !py-1 !text-[10px] copy-btn" data-command='za screenshot.png "what\'s wrong with this UI?"'>Copy</button>
+              </div>
+              <div class="font-mono text-xs text-[var(--paper)] opacity-90 overflow-x-auto whitespace-pre scrollbar-hide">
+                <code>za screenshot.png "what's wrong with this UI?"</code>
+              </div>
+              <div class="text-[11px] opacity-50 mt-1">PNG, JPG, GIF, WebP — sent as visual context via Gemini. If Gemini is unavailable, you'll get a clear error.</div>
+            </div>
+
+            <!-- Mixed -->
+            <div class="border border-[var(--border)] bg-[#000000] p-4 rounded-sm">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs uppercase font-semibold tracking-wider text-[var(--paper)]">🔀 Mix Files + Prompt</span>
+                <button type="button" class="btn-ghost !px-2.5 !py-1 !text-[10px] copy-btn" data-command='za hello.txt error.html ss.png "analyze the problem and its solution"'>Copy</button>
+              </div>
+              <div class="font-mono text-xs text-[var(--paper)] opacity-90 overflow-x-auto whitespace-pre scrollbar-hide">
+                <code>za hello.txt error.html ss.png "analyze the problem and its solution"</code>
+              </div>
+              <div class="text-[11px] opacity-50 mt-1">Any mix of text and image files. Non-existent paths are treated as prompt text — no errors.</div>
+            </div>
+
+            <!-- Combine with pipe -->
+            <div class="border border-[var(--border)] bg-[#000000] p-4 rounded-sm">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs uppercase font-semibold tracking-wider text-[var(--paper)]">⚡ Combine with Pipe</span>
+                <button type="button" class="btn-ghost !px-2.5 !py-1 !text-[10px] copy-btn" data-command='gcc main.c 2>&1 | za main.c "fix this error"'>Copy</button>
+              </div>
+              <div class="font-mono text-xs text-[var(--paper)] opacity-90 overflow-x-auto whitespace-pre scrollbar-hide">
+                <code>gcc main.c 2>&amp;1 | za main.c "fix this error"</code>
+              </div>
+              <div class="text-[11px] opacity-50 mt-1">Pipe compiler output while also tagging the source file — the AI sees both simultaneously.</div>
+            </div>
+          </div>
+        </div>
+
         <!-- TROUBLESHOOTING & FAQS -->
         <div class="card p-6 mb-8">
           <h2 class="text-xl font-bold uppercase tracking-wider mb-2">Troubleshooting & FAQs</h2>
@@ -370,6 +432,21 @@ if (user?.role === 'admin') {
                 <div class="font-mono text-[11px] bg-[#000000] p-2.5 border border-[var(--border)] text-[var(--paper)] mt-1">
                   za -t "Explain how graph cycle detection works using Tarjan's algorithm"
                 </div>
+              </div>
+            </div>
+
+            <!-- FAQ 6: Image support error -->
+            <div class="border border-[var(--border)] p-4 bg-[#050505] rounded-sm">
+              <div class="flex items-center gap-2 mb-2 font-mono text-xs font-bold text-violet-400">
+                <span class="text-violet-400 font-bold">🖼</span> Error: Image analysis unavailable
+              </div>
+              <div class="text-xs opacity-80 space-y-2">
+                <div>Image attachments (PNG, JPG, GIF, WebP) require <strong>Gemini</strong> — the only vision-capable model on this server. If Gemini is temporarily down, <code class="font-mono bg-[rgba(242,242,242,0.1)] px-1">za</code> will tell you clearly:</div>
+                <div class="font-mono text-[11px] bg-[#000000] p-2.5 border border-[var(--border)] text-red-400 space-y-1">
+                  <div>Error: Image analysis requires a vision-capable model (Gemini), which is</div>
+                  <div>currently unavailable on this server.</div>
+                </div>
+                <div class="opacity-70">Options: wait a few minutes and retry, or switch to text files / piped input instead.</div>
               </div>
             </div>
           </div>

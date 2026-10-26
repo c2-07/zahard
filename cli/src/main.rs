@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use serde::{Deserialize, Serialize};
@@ -18,10 +18,27 @@ struct LoginResponse {
     error: Option<String>,
 }
 
+/// A file attachment: either text content or a base64-encoded image.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Attachment {
+    Text {
+        name: String,
+        content: String,
+    },
+    Image {
+        name: String,
+        mime_type: String,
+        data: String, // base64
+    },
+}
+
 #[derive(Serialize)]
 struct MakeRequest {
     prompt: String,
     thinking: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<Attachment>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +46,7 @@ struct MakeResponse {
     text: Option<String>,
     error: Option<String>,
     details: Option<serde_json::Value>,
+    image_support_required: Option<bool>,
 }
 
 const DEFAULT_API_URL: &str = match option_env!("ZA_DEFAULT_API_URL") {
@@ -250,6 +268,7 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  za [OPTIONS] <PROMPT...>");
+    println!("  za [OPTIONS] <FILE>... <PROMPT>");
     println!("  za <COMMAND>");
     println!("  cat <FILE> | za [OPTIONS] [PROMPT]");
     println!();
@@ -267,6 +286,11 @@ fn print_usage() {
     println!("  -t, --thinking        Prioritize reasoning model");
     println!("  -v, --version         Show CLI version");
     println!();
+    println!("File Tagging:");
+    println!("  Pass file paths as arguments to attach them as context.");
+    println!("  Text files are inlined; images are sent as visual context.");
+    println!("  Supported image types: .png .jpg .jpeg .gif .webp");
+    println!();
     println!("Examples:");
     println!("  za Explain binary search in simple terms");
     println!("  za \"Explain binary search\"");
@@ -274,6 +298,9 @@ fn print_usage() {
     println!("  cat solution.c | za \"find the memory leak\"");
     println!("  gcc main.c 2>&1 | za \"how to fix this compilation error\"");
     println!("  za -t \"solve traveling salesperson problem\"");
+    println!("  za hello.txt error.html \"analyze the problem and its solution\"");
+    println!("  za screenshot.png \"what's wrong with this UI?\"");
+    println!("  za main.rs Cargo.toml \"explain this project structure\"");
 }
 
 pub fn sanitize_output(text: &str, is_file_output: bool) -> String {
@@ -320,7 +347,113 @@ pub fn trim_outer_quotes(s: &str) -> &str {
     }
 }
 
-fn cmd_make(prompt: &str, thinking: bool, output_file: Option<&str>) {
+/// Returns the MIME type if the extension is a supported image type.
+pub fn image_mime_type(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Attempt to load a file as an attachment. Returns None if path doesn't exist.
+pub fn load_attachment(path: &str) -> Option<Attachment> {
+    let p = Path::new(path);
+    if !p.exists() || !p.is_file() {
+        return None;
+    }
+    let name = p.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_string();
+
+    if let Some(mime) = image_mime_type(p) {
+        // Binary image: base64 encode
+        match fs::read(p) {
+            Ok(bytes) => Some(Attachment::Image {
+                name,
+                mime_type: mime.to_string(),
+                data: base64_encode(&bytes),
+            }),
+            Err(e) => {
+                eprintln!("Warning: Could not read image '{}': {}", path, e);
+                None
+            }
+        }
+    } else {
+        // Text file
+        match fs::read_to_string(p) {
+            Ok(content) => Some(Attachment::Text { name, content }),
+            Err(_) => {
+                // Fallback: read as bytes and lossy-convert
+                match fs::read(p) {
+                    Ok(bytes) => Some(Attachment::Text {
+                        name,
+                        content: String::from_utf8_lossy(&bytes).to_string(),
+                    }),
+                    Err(e) => {
+                        eprintln!("Warning: Could not read file '{}': {}", path, e);
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Minimal base64 encoder (no external crate needed).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Build the final prompt string, embedding text attachments inline.
+/// Image attachments are referenced by name (the server handles the actual image data).
+pub fn build_prompt_with_attachments(user_prompt: &str, piped_input: &str, attachments: &[Attachment]) -> Option<String> {
+    let base = build_piped_prompt(user_prompt, piped_input)?;
+
+    if attachments.is_empty() {
+        return Some(base);
+    }
+
+    let mut parts = vec![base];
+
+    for attachment in attachments {
+        match attachment {
+            Attachment::Text { name, content } => {
+                let ext = Path::new(name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                parts.push(format!(
+                    "[Attached File: {}]\n```{}\n{}\n```",
+                    name, ext, content.trim()
+                ));
+            }
+            Attachment::Image { name, .. } => {
+                // Just note the image name; server sends the actual image data
+                parts.push(format!("[Attached Image: {}]", name));
+            }
+        }
+    }
+
+    Some(parts.join("\n\n"))
+}
+
+fn cmd_make(prompt: &str, thinking: bool, output_file: Option<&str>, attachments: Vec<Attachment>) {
     clean_legacy_user_file();
     if !is_logged_in() {
         eprintln!("Error: Not logged in.");
@@ -331,9 +464,25 @@ fn cmd_make(prompt: &str, thinking: bool, output_file: Option<&str>) {
     let cookie_val = fs::read_to_string(get_cookie_file()).unwrap_or_default();
     let api_url = format!("{}/make", get_api_url());
     
+    // Print attachment summary to stderr so it doesn't pollute stdout
+    if !attachments.is_empty() {
+        let summary: Vec<String> = attachments.iter().map(|a| match a {
+            Attachment::Text { name, content } => format!("  📄 {} ({} chars)", name, content.len()),
+            Attachment::Image { name, mime_type, data } => {
+                let bytes = data.len() * 3 / 4; // approximate
+                format!("  🖼  {} ({}, ~{} bytes)", name, mime_type, bytes)
+            }
+        }).collect();
+        eprintln!("Attaching {} file(s):", attachments.len());
+        for s in &summary {
+            eprintln!("{}", s);
+        }
+    }
+
     let req_body = MakeRequest {
         prompt: prompt.to_string(),
         thinking,
+        attachments,
     };
 
     let resp = match ureq::post(&api_url)
@@ -352,9 +501,19 @@ fn cmd_make(prompt: &str, thinking: bool, output_file: Option<&str>) {
         error: Some("Failed to parse response".to_string()),
         text: None,
         details: None,
+        image_support_required: None,
     });
 
     if status != 200 {
+        if status == 503 && resp_body.image_support_required == Some(true) {
+            eprintln!("Error: Image analysis requires a vision-capable model (Gemini), which is");
+            eprintln!("currently unavailable on this server.");
+            eprintln!();
+            eprintln!("Options:");
+            eprintln!("  • Try again in a few minutes");
+            eprintln!("  • Remove image files and use text files or piped input instead");
+            process::exit(1);
+        }
         if status == 429 {
             eprintln!("Rate limit reached: {}", resp_body.error.unwrap_or_else(|| "Daily limit of 100 requests reached. Quota resets at midnight UTC.".to_string()));
             process::exit(1);
@@ -449,7 +608,8 @@ fn main() {
 
     let mut thinking = false;
     let mut output_file: Option<String> = None;
-    let mut prompt_tokens = Vec::new();
+    let mut prompt_tokens: Vec<&str> = Vec::new();
+    let mut attachments: Vec<Attachment> = Vec::new();
 
     let mut idx = 1;
     while idx < raw_args.len() {
@@ -476,13 +636,18 @@ fn main() {
             output_file = Some(val.to_string());
             idx += 1;
         } else {
-            prompt_tokens.push(arg.as_str());
+            // Try to load as a file attachment; if it doesn't exist, treat as prompt text
+            if let Some(attachment) = load_attachment(arg.as_str()) {
+                attachments.push(attachment);
+            } else {
+                prompt_tokens.push(arg.as_str());
+            }
             idx += 1;
         }
     }
 
     let joined_prompt = prompt_tokens.join(" ");
-    let final_prompt = match build_piped_prompt(&joined_prompt, &piped_input) {
+    let final_prompt = match build_prompt_with_attachments(&joined_prompt, &piped_input, &attachments) {
         Some(p) => p,
         None => {
             eprintln!("Error: Prompt cannot be empty.");
@@ -491,7 +656,7 @@ fn main() {
         }
     };
 
-    cmd_make(&final_prompt, thinking, output_file.as_deref());
+    cmd_make(&final_prompt, thinking, output_file.as_deref(), attachments);
 }
 
 #[cfg(test)]
@@ -564,5 +729,154 @@ mod tests {
     fn test_build_piped_prompt_empty() {
         let prompt = build_piped_prompt("  ", "");
         assert!(prompt.is_none());
+    }
+
+    #[test]
+    fn test_image_mime_type() {
+        assert_eq!(image_mime_type(Path::new("photo.png")), Some("image/png"));
+        assert_eq!(image_mime_type(Path::new("photo.JPG")), Some("image/jpeg"));
+        assert_eq!(image_mime_type(Path::new("photo.jpeg")), Some("image/jpeg"));
+        assert_eq!(image_mime_type(Path::new("anim.gif")), Some("image/gif"));
+        assert_eq!(image_mime_type(Path::new("img.webp")), Some("image/webp"));
+        assert_eq!(image_mime_type(Path::new("main.rs")), None);
+        assert_eq!(image_mime_type(Path::new("no_ext")), None);
+    }
+
+    #[test]
+    fn test_base64_encode() {
+        // Known vectors
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"Hello, World!"), "SGVsbG8sIFdvcmxkIQ==");
+    }
+
+    #[test]
+    fn test_load_attachment_nonexistent() {
+        // A path that doesn't exist should return None
+        assert!(load_attachment("/tmp/__za_nonexistent_test_file_xyz__.txt").is_none());
+    }
+
+    #[test]
+    fn test_load_attachment_text_file() {
+        use std::io::Write;
+        let mut tmp = std::env::temp_dir();
+        tmp.push("za_test_attach.txt");
+        let mut f = fs::File::create(&tmp).unwrap();
+        writeln!(f, "hello world").unwrap();
+
+        let att = load_attachment(tmp.to_str().unwrap());
+        assert!(att.is_some());
+        match att.unwrap() {
+            Attachment::Text { name, content } => {
+                assert!(name.ends_with("za_test_attach.txt"));
+                assert!(content.contains("hello world"));
+            }
+            _ => panic!("Expected text attachment"),
+        }
+        let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_load_attachment_image_file() {
+        // Minimal 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, // IDAT chunk
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC,
+            0x33, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, // IEND chunk
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut tmp = std::env::temp_dir();
+        tmp.push("za_test_attach.png");
+        fs::write(&tmp, png_bytes).unwrap();
+
+        let att = load_attachment(tmp.to_str().unwrap());
+        assert!(att.is_some());
+        match att.unwrap() {
+            Attachment::Image { name, mime_type, data } => {
+                assert!(name.ends_with("za_test_attach.png"));
+                assert_eq!(mime_type, "image/png");
+                assert!(!data.is_empty());
+            }
+            _ => panic!("Expected image attachment"),
+        }
+        let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_build_prompt_with_text_attachments() {
+        let attachments = vec![
+            Attachment::Text {
+                name: "hello.txt".to_string(),
+                content: "This is a test file.".to_string(),
+            },
+        ];
+        let result = build_prompt_with_attachments("analyze this", "", &attachments);
+        assert!(result.is_some());
+        let s = result.unwrap();
+        assert!(s.contains("analyze this"));
+        assert!(s.contains("[Attached File: hello.txt]"));
+        assert!(s.contains("This is a test file."));
+    }
+
+    #[test]
+    fn test_build_prompt_with_image_attachments() {
+        let attachments = vec![
+            Attachment::Image {
+                name: "ss.png".to_string(),
+                mime_type: "image/png".to_string(),
+                data: "abc123".to_string(),
+            },
+        ];
+        let result = build_prompt_with_attachments("what is this?", "", &attachments);
+        assert!(result.is_some());
+        let s = result.unwrap();
+        assert!(s.contains("what is this?"));
+        assert!(s.contains("[Attached Image: ss.png]"));
+        // base64 data should NOT be in the prompt text itself
+        assert!(!s.contains("abc123"));
+    }
+
+    #[test]
+    fn test_build_prompt_no_prompt_no_pipe_with_attachments() {
+        // If there's no user prompt AND no pipe but there ARE attachments,
+        // the attachment names alone don't create a prompt — user needs a question.
+        let attachments = vec![
+            Attachment::Text {
+                name: "file.txt".to_string(),
+                content: "content".to_string(),
+            },
+        ];
+        // build_piped_prompt returns None for empty prompt + empty pipe
+        let result = build_prompt_with_attachments("  ", "", &attachments);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_build_prompt_mixed_attachments() {
+        let attachments = vec![
+            Attachment::Text {
+                name: "error.html".to_string(),
+                content: "<div>error</div>".to_string(),
+            },
+            Attachment::Image {
+                name: "screenshot.png".to_string(),
+                mime_type: "image/png".to_string(),
+                data: "base64data".to_string(),
+            },
+        ];
+        let result = build_prompt_with_attachments("analyze the problem", "", &attachments);
+        assert!(result.is_some());
+        let s = result.unwrap();
+        assert!(s.contains("analyze the problem"));
+        assert!(s.contains("[Attached File: error.html]"));
+        assert!(s.contains("<div>error</div>"));
+        assert!(s.contains("[Attached Image: screenshot.png]"));
     }
 }

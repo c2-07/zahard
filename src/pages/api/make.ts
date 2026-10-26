@@ -4,6 +4,74 @@ import { verifySession } from '../../lib/auth';
 import { generateText } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+interface TextAttachment {
+  type: 'text';
+  name: string;
+  content: string;
+}
+
+interface ImageAttachment {
+  type: 'image';
+  name: string;
+  mime_type: string;
+  data: string; // base64
+}
+
+type Attachment = TextAttachment | ImageAttachment;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the system + user prompt incorporating any text attachments.
+ * Image attachments are returned separately for multimodal content parts.
+ */
+function buildPromptParts(rawPrompt: string, attachments: Attachment[]) {
+  const textAttachments = attachments.filter((a): a is TextAttachment => a.type === 'text');
+  const imageAttachments = attachments.filter((a): a is ImageAttachment => a.type === 'image');
+
+  let prompt = rawPrompt;
+  // Text attachments are already inlined by the CLI, but we also accept them
+  // server-side for safety (e.g. future web clients).
+  for (const att of textAttachments) {
+    const ext = att.name.split('.').pop() ?? '';
+    if (!prompt.includes(`[Attached File: ${att.name}]`)) {
+      prompt += `\n\n[Attached File: ${att.name}]\n\`\`\`${ext}\n${att.content.trim()}\n\`\`\``;
+    }
+  }
+
+  return { prompt, imageAttachments };
+}
+
+/**
+ * The system instruction prepended to every request.
+ */
+const SYSTEM_INSTRUCTION = `Solve the user's request and verify the answer before responding.
+
+If the request asks you to create, modify, or provide source code:
+- Return only the final source code.
+- Format the code cleanly and consistently.
+- Use proper indentation, spacing, and line breaks.
+- Follow standard conventions for the language.
+- Do not include comments.
+- Do not include explanations.
+- Do not use Markdown code fences.
+- Do not include any text before or after the code.
+- The output must be directly writable to a source file.
+
+If the request does not require source code:
+- Return a concise, direct answer.
+- Do not generate code unless it is necessary to answer the request.`;
+
+// ---------------------------------------------------------------------------
+// Route
+// ---------------------------------------------------------------------------
+
 export const POST: APIRoute = async ({ request, cookies }) => {
   // 1. Check API switch
   const apiEnabled = await getSetting('api_enabled');
@@ -85,8 +153,8 @@ export const POST: APIRoute = async ({ request, cookies }) => {
     console.warn('Failed to update activity metrics:', err);
   }
 
-  // 3. Extract prompt
-  let body;
+  // 3. Extract prompt and attachments
+  let body: { prompt?: unknown; thinking?: unknown; attachments?: unknown };
   try {
     body = await request.json();
   } catch (err) {
@@ -96,23 +164,45 @@ export const POST: APIRoute = async ({ request, cookies }) => {
     });
   }
 
-  const { prompt, thinking } = body;
-  if (!prompt || typeof prompt !== 'string') {
+  const { prompt: rawPrompt, thinking, attachments: rawAttachments } = body;
+
+  if (!rawPrompt || typeof rawPrompt !== 'string') {
     return new Response(JSON.stringify({ error: 'Prompt is required and must be a string' }), { 
       status: 400,
       headers: { 'Content-Type': 'application/json' }
     });
   }
 
-  if (prompt.length > 50000) {
+  if (rawPrompt.length > 50000) {
     return new Response(JSON.stringify({ error: 'Prompt exceeds maximum length (50000 characters)' }), { 
       status: 413,
       headers: { 'Content-Type': 'application/json' }
     });
   }
 
+  // Parse and validate attachments
+  const attachments: Attachment[] = [];
+  if (Array.isArray(rawAttachments)) {
+    for (const att of rawAttachments) {
+      if (att?.type === 'text' && typeof att.name === 'string' && typeof att.content === 'string') {
+        attachments.push({ type: 'text', name: att.name, content: att.content });
+      } else if (
+        att?.type === 'image' &&
+        typeof att.name === 'string' &&
+        typeof att.mime_type === 'string' &&
+        typeof att.data === 'string'
+      ) {
+        // Basic MIME type allowlist
+        const allowedMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+        if (allowedMimes.includes(att.mime_type)) {
+          attachments.push({ type: 'image', name: att.name, mime_type: att.mime_type, data: att.data });
+        }
+      }
+    }
+  }
+
   // MOCK TEST BYPASS: Avoid token usage during automated testing
-  if (prompt === '__TEST_PROMPT__') {
+  if (rawPrompt === '__TEST_PROMPT__') {
     return new Response(JSON.stringify({ 
       success: true, 
       text: 'This is a mocked AI response for testing.', 
@@ -123,37 +213,60 @@ export const POST: APIRoute = async ({ request, cookies }) => {
     });
   }
 
+  // Build prompt with text attachments embedded
+  const { prompt, imageAttachments } = buildPromptParts(rawPrompt, attachments);
+  const hasImages = imageAttachments.length > 0;
+
   // 4. LLM Fallback Logic
   const allProviders = [
     {
       name: 'gemini',
       client: createOpenAI({ baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/', apiKey: process.env.GEMINI_API_KEY || '' }),
       model: 'gemini-3.8-flash',
-      hasKey: !!process.env.GEMINI_API_KEY
+      hasKey: !!process.env.GEMINI_API_KEY,
+      supportsImages: true,
     },
     {
       name: 'groq',
       client: createOpenAI({ baseURL: 'https://api.groq.com/openai/v1', apiKey: process.env.GROQ_API_KEY || '' }),
       model: 'openai/gpt-oss-20b',
-      hasKey: !!process.env.GROQ_API_KEY
+      hasKey: !!process.env.GROQ_API_KEY,
+      supportsImages: false,
     },
     {
       name: 'openrouter',
       client: createOpenAI({ baseURL: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' }),
       model: 'openai/gpt-oss-20b',
-      hasKey: !!process.env.OPENROUTER_API_KEY
+      hasKey: !!process.env.OPENROUTER_API_KEY,
+      supportsImages: false,
     }
   ];
 
   let providers;
-  if (thinking) {
+  if (thinking || hasImages) {
+    // Gemini first for thinking mode and image support
     providers = [allProviders[0], allProviders[1], allProviders[2]];
   } else {
     providers = [allProviders[1], allProviders[2], allProviders[0]];
   }
 
+  // If there are images, skip providers that don't support them
+  const eligibleProviders = hasImages
+    ? providers.filter(p => p.supportsImages)
+    : providers;
+
+  if (eligibleProviders.length === 0) {
+    return new Response(JSON.stringify({
+      error: 'Image attachments require a vision-capable model (Gemini). It is currently unavailable — try again later or remove the image files and use text only.',
+      image_support_required: true,
+    }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
   let allErrors: Record<string, string> = {};
-  for (const provider of providers) {
+  for (const provider of eligibleProviders) {
     try {
       if (!provider.hasKey) {
         console.warn(`Skipping ${provider.name}, missing API key`);
@@ -161,10 +274,35 @@ export const POST: APIRoute = async ({ request, cookies }) => {
         continue;
       }
 
-      const { text } = await generateText({
-        model: provider.client(provider.model),
-        prompt: `Solve the user's request and verify the answer before responding.\n\nIf the request asks you to create, modify, or provide source code:\n- Return only the final source code.\n- Format the code cleanly and consistently.\n- Use proper indentation, spacing, and line breaks.\n- Follow standard conventions for the language.\n- Do not include comments.\n- Do not include explanations.\n- Do not use Markdown code fences.\n- Do not include any text before or after the code.\n- The output must be directly writable to a source file.\n\nIf the request does not require source code:\n- Return a concise, direct answer.\n- Do not generate code unless it is necessary to answer the request.\n\nUser request:\n${prompt}`,
-      });
+      let text: string;
+
+      if (hasImages && provider.supportsImages) {
+        // Multimodal request: build content parts array
+        const userContent: Array<{ type: 'text'; text: string } | { type: 'image'; image: string; mimeType: string }> = [
+          { type: 'text', text: `${SYSTEM_INSTRUCTION}\n\nUser request:\n${prompt}` }
+        ];
+
+        for (const img of imageAttachments) {
+          userContent.push({
+            type: 'image',
+            image: img.data,
+            mimeType: img.mime_type,
+          });
+        }
+
+        const result = await generateText({
+          model: provider.client(provider.model),
+          messages: [{ role: 'user', content: userContent }],
+        });
+        text = result.text;
+      } else {
+        // Text-only request
+        const result = await generateText({
+          model: provider.client(provider.model),
+          prompt: `${SYSTEM_INSTRUCTION}\n\nUser request:\n${prompt}`,
+        });
+        text = result.text;
+      }
 
       const cleanText = text ? text.replace(/\0/g, '').replace(/^\uFEFF/, '') : text;
       return new Response(JSON.stringify({ success: true, text: cleanText, provider: provider.name }), { 
