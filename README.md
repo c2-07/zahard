@@ -105,8 +105,8 @@ When you pass a file path as an argument:
 A summary is printed to `stderr` when files are attached:
 ```
 Attaching 2 file(s):
-  📄 error.html (842 chars)
-  🖼  screenshot.png (image/png, ~24576 bytes)
+  error.html (842 chars)
+  screenshot.png (image/png, ~24576 bytes)
 ```
 
 ---
